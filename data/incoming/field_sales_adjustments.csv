@@ -1,0 +1,4 @@
+order_id,override_rebate_pct,override_status,sales_rep_notes
+ord-3002 ,8.0,,Approved 8% Q4 formulary rebate
+ORD-3005,,DELIVERED,Confirmed cold-chain delivery on Dec 11
+ORD-3009,15.0,DELIVERED,Orphan adjustment for non-existent order
