@@ -1,0 +1,6 @@
+
+drug_code,brand_name,therapeutic_area,wac_unit_price,requires_cold_chain
+DRG-01,OncoMab 400mg,Oncology,1200.00,True
+DRG-02,ImmunoShield 150mg,Immunology,850.00,True
+DRG-03,CardioFlow XR,Cardiology,150.00,False
+DRG-04,NeuroCalm IV,Neurology,600.00,True

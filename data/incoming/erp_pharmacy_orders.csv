@@ -1,0 +1,10 @@
+order_id,hcp_id,hcp_name,territory,drug_code,vials_qty,erp_rebate_pct,order_date,erp_status
+ ord-3001 ,hcp-101,  dr. ananya sharma ,south ,drg-01,10,10.0,2026-12-01,delivered
+ORD-3002,HCP-102,DR. RAJESH MENON,  north, drg-03 ,20,,03/12/2026,Delivered
+ord-3003 ,hcp-103,  Dr. Kavitha Nair,west ,DRG-04,8,5.0,2026-12-05,DELIVERED
+ORD-3001,HCP-101,DR. ANANYA SHARMA,SOUTH,DRG-01,12,10.0,2026-12-01,DELIVERED
+ORD-3004,HCP-104,dr. vikram sethi ,North ,DRG-99,15,8.0,07/12/2026,delivered
+ord-3005,hcp-105,  dr. meera krishnan , WEST,drg-02,10,30.0,2026-12-10,PENDING
+ORD-3006,HCP-106,Dr. Arjun Verma,south,DRG-01,-5,0.0,12/12/2026,Delivered
+ORD-3007,HCP-107,  Dr. Sneha Rao ,east ,drg-02,6,12.0,2026-12-14,CANCELLED
+ORD-3008,,Dr. Ghost Account,north,DRG-03,10,5.0,2026-12-15,DELIVERED
