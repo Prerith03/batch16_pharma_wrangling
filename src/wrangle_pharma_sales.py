@@ -119,3 +119,88 @@ def prepare_pricing(pricing: pd.DataFrame) -> pd.DataFrame:
     pricing["wac_unit_price"] = pd.to_numeric(pricing["wac_unit_price"])
     pricing["requires_cold_chain"] = pricing["requires_cold_chain"].str.upper().eq("TRUE")
     return pricing
+
+# ----------------------------------------------------------------------
+# PART B: Deduplication and quarantine gate
+# ----------------------------------------------------------------------
+
+def deduplicate_orders(erp: pd.DataFrame) -> pd.DataFrame:
+    """Keep the LAST occurrence of each order_id (9 raw lines -> 8 orders)."""
+    before = len(erp)
+    erp = erp.drop_duplicates(subset=["order_id"], keep="last").reset_index(drop=True)
+    log.info("Removed %d duplicate ERP row(s); %d unique order(s)", before - len(erp), len(erp))
+    return erp
+
+
+def route_quarantine(erp: pd.DataFrame, pricing: pd.DataFrame):
+    """Split orders into (valid, quarantine) using the three rules, evaluated in order."""
+    erp = erp.copy()
+    qty = pd.to_numeric(erp["vials_qty"], errors="coerce")
+
+    rule1 = erp["hcp_id"].isna()                            # missing HCP
+    rule2 = qty.isna() | (qty <= 0)                         # null or non-positive quantity
+    rule3 = ~erp["drug_code"].isin(pricing["drug_code"])    # drug not in master (or missing)
+
+    # np.select picks the FIRST matching rule, so each row gets one reason
+    erp["rejection_reason"] = np.select(
+        [rule1, rule2, rule3],
+        [
+            "Missing mandatory HCP ID",
+            "Invalid non-positive vial quantity",
+            "Unknown or missing drug code",
+        ],
+        default="",
+    )
+
+    valid_mask = erp["rejection_reason"] == ""
+    valid = erp[valid_mask].drop(columns="rejection_reason").copy()
+
+    # Map the rejected rows onto the quarantine table schema
+    quarantine = (
+        erp[~valid_mask]
+        .rename(columns={
+            "order_id": "raw_order_id",
+            "hcp_id": "raw_hcp_id",
+            "drug_code": "raw_drug_code",
+            "vials_qty": "raw_vials_qty",
+        })[["raw_order_id", "raw_hcp_id", "raw_drug_code", "raw_vials_qty", "rejection_reason"]]
+        .sort_values("raw_order_id")
+        .reset_index(drop=True)
+    )
+
+    log.info("Quarantined %d order(s); %d valid order(s) continue", len(quarantine), len(valid))
+    return valid, quarantine
+
+
+# ----------------------------------------------------------------------
+# PART C (1/2): Merging, overrides and status filtering
+# ----------------------------------------------------------------------
+
+def enrich_orders(valid: pd.DataFrame, pricing: pd.DataFrame, adjustments: pd.DataFrame) -> pd.DataFrame:
+    """Left join pricing and field adjustments, resolve status, drop CANCELLED orders."""
+    adjustments = (
+        adjustments[["order_id", "override_rebate_pct", "override_status"]]
+        .drop_duplicates(subset=["order_id"], keep="last")
+    )
+
+    # Adjustments that match no valid order (e.g. ORD-3009) are dropped by the left join
+    orphans = sorted(set(adjustments["order_id"]) - set(valid["order_id"]))
+    log.info("Orphan adjustment(s) ignored: %s", orphans if orphans else "none")
+
+    df = valid.merge(pricing, on="drug_code", how="left")
+    df = df.merge(adjustments, on="order_id", how="left")
+
+    # Type casting
+    df["vials_qty"] = pd.to_numeric(df["vials_qty"]).astype(int)
+    df["erp_rebate_pct"] = pd.to_numeric(df["erp_rebate_pct"], errors="coerce")
+    df["override_rebate_pct"] = pd.to_numeric(df["override_rebate_pct"], errors="coerce")
+    df["requires_cold_chain"] = df["requires_cold_chain"].astype(bool)
+
+    # Field override status wins; otherwise keep the ERP status
+    df["order_status"] = df["override_status"].combine_first(df["erp_status"])
+
+    # Cancelled orders are not billable
+    before = len(df)
+    df = df[df["order_status"] != "CANCELLED"].copy()
+    log.info("Excluded %d CANCELLED order(s); %d billable order(s) remain", before - len(df), len(df))
+    return df
