@@ -35,7 +35,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import create_engine, text
+from sqlalchemy import URL, create_engine, text
 
 # ----------------------------------------------------------------------
 # PART A: Configuration, logging, schema setup
@@ -77,8 +77,14 @@ log = logging.getLogger(__name__)
 
 # SQLAlchemy engine built from the config values
 engine = create_engine(
-    f"postgresql+psycopg2://{db['user']}:{db['password']}"
-    f"@{db['host']}:{db['port']}/{db['dbname']}"
+    URL.create(
+        "postgresql+psycopg2",
+        username=db["user"],
+        password=db["password"],
+        host=db["host"],
+        port=db.getint("port"),
+        database=db["dbname"],
+    )
 )
 
 
@@ -204,3 +210,134 @@ def enrich_orders(valid: pd.DataFrame, pricing: pd.DataFrame, adjustments: pd.Da
     df = df[df["order_status"] != "CANCELLED"].copy()
     log.info("Excluded %d CANCELLED order(s); %d billable order(s) remain", before - len(df), len(df))
     return df
+
+# ----------------------------------------------------------------------
+# PART C (2/2): Dates, rebate capping, revenue, tiers
+# ----------------------------------------------------------------------
+
+def compute_revenue(df: pd.DataFrame) -> pd.DataFrame:
+    """Apply date parsing, rebate policy, cold-chain fee, net revenue and tier."""
+    df = df.copy()
+
+    # Mixed formats (YYYY-MM-DD and DD/MM/YYYY) -> ISO dates
+    df["order_date"] = pd.to_datetime(df["order_date"], format="mixed", dayfirst=True).dt.date
+
+    # Rebate priority: field override -> ERP value -> 0.0, then cap at the policy ceiling
+    base_rebate = df["override_rebate_pct"].combine_first(df["erp_rebate_pct"]).fillna(0.0)
+    df["applied_rebate_pct"] = np.minimum(base_rebate, MAX_REBATE_PCT)
+
+    df["gross_amount"] = (df["vials_qty"] * df["wac_unit_price"]).round(2)
+    df["rebate_amount"] = (df["gross_amount"] * df["applied_rebate_pct"] / 100.0).round(2)
+
+    # Cold-chain surcharge per vial, only for cold-chain drugs
+    df["cold_chain_fee"] = np.where(
+        df["requires_cold_chain"],
+        (df["vials_qty"] * COLD_CHAIN_FEE_PER_VIAL).round(2),
+        0.0,
+    )
+
+    df["final_net_revenue"] = (
+        df["gross_amount"] - df["rebate_amount"] + df["cold_chain_fee"]
+    ).round(2)
+
+    # Revenue tier (like SQL CASE WHEN)
+    df["revenue_tier"] = np.select(
+        [df["final_net_revenue"] >= PLATINUM_THRESHOLD, df["final_net_revenue"] >= GOLD_THRESHOLD],
+        ["PLATINUM", "GOLD"],
+        default="STANDARD",
+    )
+
+    columns = [
+        "order_id", "hcp_id", "hcp_name", "territory", "drug_code", "brand_name",
+        "therapeutic_area", "requires_cold_chain", "vials_qty", "wac_unit_price",
+        "applied_rebate_pct", "gross_amount", "rebate_amount", "cold_chain_fee",
+        "final_net_revenue", "order_date", "order_status", "revenue_tier",
+    ]
+    return df[columns].sort_values("order_id").reset_index(drop=True)
+
+
+# ----------------------------------------------------------------------
+# PART D: Territory rollup
+# ----------------------------------------------------------------------
+
+def build_territory_summary(sales: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate billable orders by territory."""
+    work = sales.copy()
+    # Helper column so cold-chain vials can be summed inside one groupby
+    work["cold_vials"] = np.where(work["requires_cold_chain"], work["vials_qty"], 0)
+
+    summary = work.groupby("territory").agg(
+        total_valid_orders=("order_id", "count"),
+        delivered_orders=("order_status", lambda s: (s == "DELIVERED").sum()),
+        total_vials_sold=("vials_qty", "sum"),
+        cold_chain_vials=("cold_vials", "sum"),
+        total_net_revenue=("final_net_revenue", "sum"),
+    ).reset_index()
+
+    summary["total_net_revenue"] = summary["total_net_revenue"].round(2)
+    summary["avg_order_revenue"] = (
+        summary["total_net_revenue"] / summary["total_valid_orders"]
+    ).round(2)
+    return summary.sort_values("territory").reset_index(drop=True)
+
+
+# ----------------------------------------------------------------------
+# PART E: Idempotent persistence
+# ----------------------------------------------------------------------
+
+def persist(sales: pd.DataFrame, quarantine: pd.DataFrame, summary: pd.DataFrame) -> None:
+    """Truncate and reload all three tables inside ONE transaction."""
+    with engine.begin() as conn:
+        # RESTART IDENTITY makes quarantine_id start from 1 on every run
+        conn.execute(text(
+            "TRUNCATE TABLE wrangled_specialty_sales, quarantine_rejected_orders, "
+            "territory_performance_summary RESTART IDENTITY"
+        ))
+        sales.to_sql("wrangled_specialty_sales", con=conn, if_exists="append", index=False)
+        quarantine.to_sql("quarantine_rejected_orders", con=conn, if_exists="append", index=False)
+        summary.to_sql("territory_performance_summary", con=conn, if_exists="append", index=False)
+
+    log.info("Loaded %d row(s) into wrangled_specialty_sales", len(sales))
+    log.info("Loaded %d row(s) into quarantine_rejected_orders", len(quarantine))
+    log.info("Loaded %d row(s) into territory_performance_summary", len(summary))
+
+
+# ----------------------------------------------------------------------
+# Orchestration
+# ----------------------------------------------------------------------
+
+def main() -> None:
+    log.info("wrangle_pharma_sales.py started")
+    init_schema()
+
+    # Read and standardize the three sources
+    erp = standardize_text(
+        read_csv_as_text("erp_pharmacy_orders.csv"),
+        ["order_id", "hcp_id", "hcp_name", "drug_code", "territory", "erp_status"],
+    )
+    adjustments = standardize_text(
+        read_csv_as_text("field_sales_adjustments.csv"),
+        ["order_id", "override_status"],
+    )
+    pricing = prepare_pricing(
+        standardize_text(read_csv_as_text("drug_pricing_master.csv"), ["drug_code"])
+    )
+
+    # Dedupe -> quarantine -> enrich -> compute -> aggregate
+    erp = deduplicate_orders(erp)
+    valid, quarantine = route_quarantine(erp, pricing)
+    enriched = enrich_orders(valid, pricing, adjustments)
+    sales = compute_revenue(enriched)
+    summary = build_territory_summary(sales)
+
+    persist(sales, quarantine, summary)
+    log.info("wrangle_pharma_sales.py completed successfully")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        log.exception("Pipeline failed")
+        sys.exit(1)
+    sys.exit(0)
